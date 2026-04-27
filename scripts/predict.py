@@ -1,5 +1,5 @@
 """
-Walk-forward stratejiyle ETH fiyat tahmini yapar.
+Walk-forward stratejiyle ETH fiyat yönü tahmini yapar.
 
 Her test günü için Claude'a şunlar gönderilir:
   - Son 14 günlük kapanış fiyatı
@@ -7,10 +7,13 @@ Her test günü için Claude'a şunlar gönderilir:
   - Son 3 günlük MACD (line, signal, hist)
   - O günkü Fear & Greed endeksi
 
+Claude'dan fiyat değil, bir sonraki günün fiyatı bugünkünden
+yüksek mi (UP) yoksa düşük mü (DOWN) olacağı istenir.
 10 snapshot tek bir Claude API çağrısında gönderilir.
 Sonuçlar data/predictions.json'a kaydedilir.
 """
 
+import argparse
 import json
 import os
 import re
@@ -63,33 +66,58 @@ def build_snapshots(all_entries: list) -> tuple[list, list]:
         last = all_entries[last_known_idx]
         target_date = actual_entries[i]["date"]
 
+        # Tarihleri gizle: Claude'un eğitim verisiyle eşleştirmesini engellemek için
+        # gerçek tarihler yerine göreceli etiketler kullanılır.
+        anon_prices = [
+            {"gun": f"gun_{j+1}", "price": e["price"]}
+            for j, e in enumerate(price_window)
+        ]
+        anon_macd = [
+            {
+                "gun": f"gun_{PRICE_WINDOW - MACD_WINDOW + j + 1}",
+                "macd_line": e["macd_line"],
+                "macd_signal": e["macd_signal"],
+                "macd_hist": e["macd_hist"],
+            }
+            for j, e in enumerate(macd_window)
+        ]
+
         snapshots.append({
             "snapshot_id": i + 1,
-            "predict_date": target_date,
-            "last_known_date": last["date"],
-            "last_14_closing_prices": price_window,
+            "last_known_price": last["price"],
+            "last_14_closing_prices": anon_prices,
             "rsi_14": last["rsi_14"],
-            "last_3_macd": macd_window,
+            "last_3_macd": anon_macd,
             "fear_greed_value": last["fear_greed_value"],
             "fear_greed_label": last["fear_greed_label"],
+            # Gerçek tarihler sadece sonuç eşleştirme için saklanır, Claude'a gönderilmez
+            "_predict_date": target_date,
+            "_last_known_date": last["date"],
         })
 
     return snapshots, actual_entries
 
 
 def build_prompt(snapshots: list) -> str:
-    snapshots_json = json.dumps(snapshots, indent=2)
+    # _predict_date ve _last_known_date alanlarını Claude'a göndermeden çıkar
+    clean_snapshots = [
+        {k: v for k, v in s.items() if not k.startswith("_")}
+        for s in snapshots
+    ]
+    snapshots_json = json.dumps(clean_snapshots, indent=2)
     placeholder_lines = "\n    ".join(
-        f'{{"snapshot_id": {i+1}, "date": "YYYY-MM-DD", "predicted_price": 0.00}}{"," if i < len(snapshots)-1 else ""}'
+        f'{{"snapshot_id": {i+1}, "direction": "UP"}}{"," if i < len(snapshots)-1 else ""}'
         for i in range(len(snapshots))
     )
-    return f"""You are a cryptocurrency price analyst. You will receive {len(snapshots)} Ethereum (ETH/USD) market snapshots. Each snapshot contains indicators known BEFORE the `predict_date`. Predict the closing price for each `predict_date`.
+    return f"""You are a cryptocurrency price analyst. You will receive {len(snapshots)} Ethereum (ETH/USD) market snapshots. Each snapshot contains only technical indicators and recent price history — no dates are provided. Your task: based solely on the indicators and price pattern, predict whether the NEXT day's closing price will be HIGHER or LOWER than `last_known_price`.
 
 Indicator guide:
 - RSI(14): >70 overbought, <30 oversold, 50 = neutral
 - MACD line vs signal: line above signal = bullish momentum
 - MACD histogram: positive = growing bullish momentum, negative = bearish
 - Fear & Greed (0-100): 0-24 Extreme Fear, 25-44 Fear, 45-55 Neutral, 56-74 Greed, 75-100 Extreme Greed
+
+Respond with "UP" if the next day's price will be higher than `last_known_price`, or "DOWN" if it will be lower.
 
 Market snapshots:
 {snapshots_json}
@@ -110,15 +138,29 @@ def parse_predictions(text: str) -> list:
     match = re.search(r'\{[\s\S]*\}', text)
     if not match:
         raise ValueError(f"JSON bulunamadı. Claude yanıtı:\n{text}")
-    return json.loads(match.group())["predictions"]
+    preds = json.loads(match.group())["predictions"]
+    # direction değerini büyük harfe normalize et
+    for p in preds:
+        p["direction"] = p.get("direction", "").upper()
+        if p["direction"] not in ("UP", "DOWN"):
+            raise ValueError(f"Geçersiz direction değeri: {p['direction']}")
+    return preds
 
 
 def main():
-    if not os.path.exists(PRICES_FILE):
-        print(f"Hata: {PRICES_FILE} bulunamadı. Önce fetch_data.py çalıştırın.")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--prices", default=PRICES_FILE, help="Fiyat veri dosyası")
+    parser.add_argument("--output", default=OUTPUT_FILE, help="Çıktı dosyası")
+    args = parser.parse_args()
+
+    prices_file = args.prices
+    output_file = args.output
+
+    if not os.path.exists(prices_file):
+        print(f"Hata: {prices_file} bulunamadı.")
         return
 
-    with open(PRICES_FILE) as f:
+    with open(prices_file) as f:
         all_entries = json.load(f)
 
     if len(all_entries) < CONTEXT_DAYS + PREDICT_DAYS:
@@ -142,32 +184,49 @@ def main():
     response_text = message.content[0].text
     predictions = parse_predictions(response_text)
 
-    # Gerçek fiyatları ekle
+    # snapshot_id üzerinden gerçek tarih ve fiyat eşleştir
+    sid_to_snapshot = {s["snapshot_id"]: s for s in snapshots}
     for p in predictions:
-        p["actual_price"] = actual_map.get(p["date"])
+        snap = sid_to_snapshot.get(p["snapshot_id"])
+        predict_date     = snap["_predict_date"]     if snap else None
+        last_known_price = snap["last_known_price"]  if snap else None
+        actual_price     = actual_map.get(predict_date)
+
+        p["date"]             = predict_date
+        p["last_known_price"] = last_known_price
+        p["actual_price"]     = actual_price
+        if actual_price is not None and last_known_price is not None:
+            p["actual_direction"] = "UP" if actual_price > last_known_price else "DOWN"
+            p["correct"] = p["direction"] == p["actual_direction"]
+        else:
+            p["actual_direction"] = None
+            p["correct"] = None
 
     output = {
         "model": "claude-sonnet-4-6",
-        "strategy": "walk_forward_with_indicators",
+        "strategy": "walk_forward_direction",
         "context_days": CONTEXT_DAYS,
         "predict_days": PREDICT_DAYS,
         "indicators_used": ["rsi_14", "macd_12_26_9", "fear_greed"],
         "predictions": predictions,
     }
 
-    with open(OUTPUT_FILE, "w") as f:
+    with open(output_file, "w") as f:
         json.dump(output, f, indent=2)
 
-    print(f"Tahminler kaydedildi -> {OUTPUT_FILE}\n")
-    print(f"{'Tarih':<12} {'Tahmin':>12} {'Gerçek':>12} {'Fark %':>8}")
-    print("-" * 48)
+    correct_count = sum(1 for p in predictions if p.get("correct") is True)
+    total = sum(1 for p in predictions if p.get("correct") is not None)
+
+    print(f"Tahminler kaydedildi -> {output_file}\n")
+    print(f"{'Tarih':<12} {'Önceki Fiyat':>14} {'Tahmin':>8} {'Gerçek':>8} {'Sonuç':>8}")
+    print("-" * 54)
     for p in predictions:
-        actual = p.get("actual_price")
-        if actual:
-            diff_pct = (p["predicted_price"] - actual) / actual * 100
-            print(f"{p['date']:<12} ${p['predicted_price']:>10.2f} ${actual:>10.2f} {diff_pct:>+7.1f}%")
-        else:
-            print(f"{p['date']:<12} ${p['predicted_price']:>10.2f} {'N/A':>12}")
+        actual_dir = p.get("actual_direction") or "N/A"
+        sonuc = ("DOGRU" if p.get("correct") else "YANLIS") if p.get("correct") is not None else "N/A"
+        print(f"{p['date']:<12} ${p['last_known_price']:>12.2f} {p['direction']:>8} {actual_dir:>8} {sonuc:>8}")
+
+    if total:
+        print(f"\nDogruluk: {correct_count}/{total} = %{correct_count/total*100:.1f}")
 
 
 if __name__ == "__main__":
